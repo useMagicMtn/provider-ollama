@@ -5,7 +5,7 @@ use magicmtn_provider_ollama::{VERSION, capabilities};
 use magicmtn_sdk::{
     InferenceRequest,
     inference::ModelConfiguration,
-    plugin::{Operation, ProviderError, ProviderManifest, Value},
+    plugin::{Operation, ProviderError, ProviderFailure, ProviderManifest, Value},
 };
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -54,7 +54,7 @@ async fn current_sdk_discovers_without_ollama_and_keeps_process_after_errors() {
         .await
         .unwrap_err();
     let error = error.downcast_ref::<ProviderError>().unwrap();
-    assert_eq!(error.message, "provider operation failed");
+    assert!(error.message.contains("cloud models"));
     assert!(!error.retryable);
     let error = client
         .call(
@@ -96,7 +96,7 @@ async fn maintainer_archive_installs_and_dispatches_with_current_sdk() {
         .unwrap();
     assert_eq!(installed.package.name, "ollama");
     assert_eq!(installed.package.version, VERSION);
-    assert_eq!(installed.package.protocol_version, 1);
+    assert_eq!(installed.package.protocol_version, 5);
     check_manifest(&installed.manifest);
     let pin = installed.pin();
     let error = registry
@@ -109,8 +109,12 @@ async fn maintainer_archive_installs_and_dispatches_with_current_sdk() {
         .await
         .unwrap_err();
     assert_eq!(
-        error.downcast_ref::<ProviderError>().unwrap().message,
-        "provider operation failed"
+        error
+            .downcast_ref::<ProviderFailure>()
+            .unwrap()
+            .diagnostics
+            .reason,
+        "invalid_request"
     );
     let Value::Description(manifest) = registry
         .call(
@@ -134,4 +138,55 @@ async fn maintainer_archive_installs_and_dispatches_with_current_sdk() {
         )
         .await
         .unwrap();
+}
+
+#[test]
+fn local_protocol_five_reports_safe_details_and_preserves_dispatch() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_magicmtn-provider-ollama"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (i, operation) in [
+        Operation::Describe,
+        invalid_inference(),
+        Operation::Describe,
+        Operation::Shutdown,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        serde_json::to_writer(
+            &mut input,
+            &magicmtn_sdk::plugin::Request {
+                id: i as u64 + 1,
+                protocol_version: 5,
+                provider: "ollama".into(),
+                operation,
+            },
+        )
+        .unwrap();
+        input.write_all(b"\n").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("private prompt"));
+    let responses: Vec<magicmtn_sdk::plugin::Response> = text
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let magicmtn_sdk::plugin::Outcome::Failure(failure) = &responses[1].outcome else {
+        panic!("missing diagnostics")
+    };
+    assert_eq!(failure.diagnostics.reason, "invalid_request");
+    failure.validate().unwrap();
+    assert!(matches!(
+        responses[2].outcome,
+        magicmtn_sdk::plugin::Outcome::Ok(_)
+    ));
 }

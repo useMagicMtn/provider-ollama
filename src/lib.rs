@@ -11,13 +11,66 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
+use magicmtn_sdk::plugin::{ErrorCode, ProviderDiagnostics, ProviderError, ProviderFailure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::{Host, Url};
 
 use magicmtn_sdk::{BoxFuture, InferenceBackend, InferenceRequest, InferenceResponse};
+
+fn failure(reason: &str, message: &str, action: &str, status: Option<u16>) -> anyhow::Error {
+    ProviderFailure {
+        error: ProviderError {
+            code: if status.is_some()
+                || matches!(
+                    reason,
+                    "connection_failed" | "request_timeout" | "invalid_response"
+                ) {
+                ErrorCode::UpstreamUnavailable
+            } else {
+                ErrorCode::InvalidRequest
+            },
+            retryable: false,
+            message: message.into(),
+        },
+        diagnostics: ProviderDiagnostics {
+            reason: reason.into(),
+            upstream_status: status,
+            retry_after_ms: None,
+            action: Some(action.into()),
+            context: [("operation".into(), "infer".into())].into(),
+        },
+    }
+    .into()
+}
+fn invalid(message: &str) -> anyhow::Error {
+    let response = message.starts_with("invalid Ollama")
+        || message.starts_with("Ollama chat result")
+        || message.starts_with("Ollama did not return")
+        || message.starts_with("malformed Ollama")
+        || message.starts_with("Ollama returned");
+    failure(
+        if response {
+            "invalid_response"
+        } else {
+            "invalid_request"
+        },
+        message,
+        if response {
+            "Check the local Ollama version, model compatibility, and response schema."
+        } else {
+            "Use an installed local model and supported chat or embedding parameters; check messages and tool-call arguments."
+        },
+        None,
+    )
+}
+macro_rules! check {
+    ($condition:expr, $message:literal $(,)?) => {
+        ensure!($condition, invalid($message))
+    };
+}
 
 /// Capabilities of the credential-free local inference adapter.
 /// Discovery declares task support without contacting Ollama or selecting a model.
@@ -46,15 +99,15 @@ impl OllamaProvider {
             Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
             _ => false,
         };
-        ensure!(
+        check!(
             base_url.scheme() == "http" && loopback,
             "Ollama URL must use local HTTP"
         );
-        ensure!(
+        check!(
             base_url.username().is_empty() && base_url.password().is_none(),
             "Ollama URL must not contain credentials"
         );
-        ensure!(
+        check!(
             base_url.path() == "/" && base_url.query().is_none(),
             "Ollama URL must be a base URL"
         );
@@ -67,35 +120,55 @@ impl OllamaProvider {
 
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         let url = self.base_url.join(path)?;
-        let response = self
-            .client
-            .post(url)
-            .json(&body)
-            .send()
+        let response = self.client.post(url).json(&body).send().await.map_err(|error| {
+            failure(if error.is_timeout() { "request_timeout" } else { "connection_failed" }, "Could not reach local Ollama", "Check the local Ollama listener and model loading state before retrying; request completion may be unknown.", None)
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let (reason, action) = match status.as_u16() {
+                404 => (
+                    "model_not_found",
+                    "Check the selected model with ollama list; install the intended local model explicitly.",
+                ),
+                429 => (
+                    "capacity_exceeded",
+                    "Wait for local inference capacity and reduce concurrent requests.",
+                ),
+                _ => (
+                    "http_rejected",
+                    "Inspect the local Ollama service logs and model memory requirements before retrying.",
+                ),
+            };
+            return Err(failure(
+                reason,
+                "Ollama rejected the inference request",
+                action,
+                Some(status.as_u16()),
+            ));
+        }
+        response
+            .json()
             .await
-            .context("could not reach local Ollama; start the Ollama app")?
-            .error_for_status()
-            .context("Ollama rejected the inference request")?;
-        response.json().await.context("invalid Ollama response")
+            .map_err(|_| invalid("invalid Ollama response"))
     }
 
     async fn infer_inner(&self, request: &InferenceRequest) -> Result<InferenceResponse> {
         if let Some(provider) = &request.model.provider {
-            ensure!(provider == "ollama", "model provider must be ollama");
+            check!(provider == "ollama", "model provider must be ollama");
         }
-        ensure!(
+        check!(
             !request.model.model.trim().is_empty(),
             "model name is required"
         );
-        ensure!(
+        check!(
             !request.model.model.ends_with(":cloud"),
             "Ollama cloud models are not supported by the local provider"
         );
-        ensure!(
+        check!(
             request.model.version.is_none(),
             "put the model version in the Ollama model name"
         );
-        ensure!(
+        check!(
             request.model.parameters.is_null()
                 || request.model.parameters == json!({})
                 || (request.task == "chat"
@@ -108,8 +181,10 @@ impl OllamaProvider {
             "chat" => {
                 let input: ChatInput =
                     serde_json::from_value(magicmtn_sdk::chat::normalize_input(&request.input)?)
-                        .context("chat input must contain messages with role and content")?;
-                ensure!(
+                        .map_err(|_| {
+                            invalid("chat input must contain messages with role and content")
+                        })?;
+                check!(
                     !input.messages.is_empty(),
                     "chat needs at least one message"
                 );
@@ -121,21 +196,21 @@ impl OllamaProvider {
                     body["options"] = request.model.parameters.clone();
                 }
                 let raw = self.post("api/chat", body).await?;
-                let result: ChatResult =
-                    serde_json::from_value(raw).context("invalid Ollama chat result")?;
-                ensure!(result.done, "Ollama chat result is incomplete");
-                ensure!(
+                let result: ChatResult = serde_json::from_value(raw)
+                    .map_err(|_| invalid("invalid Ollama chat result"))?;
+                check!(result.done, "Ollama chat result is incomplete");
+                check!(
                     result.message.role == "assistant",
                     "Ollama did not return an assistant message"
                 );
                 for call in &result.message.tool_calls {
-                    ensure!(
+                    check!(
                         call["function"]["name"]
                             .as_str()
                             .is_some_and(|name| !name.is_empty()),
                         "malformed Ollama tool name"
                     );
-                    ensure!(
+                    check!(
                         call["function"]["arguments"].is_object(),
                         "malformed Ollama tool arguments"
                     );
@@ -149,8 +224,8 @@ impl OllamaProvider {
             }
             "embedding" => {
                 let input: EmbeddingInput = serde_json::from_value(request.input.clone())
-                    .context("embedding input must contain texts")?;
-                ensure!(!input.texts.is_empty(), "embedding needs at least one text");
+                    .map_err(|_| invalid("embedding input must contain texts"))?;
+                check!(!input.texts.is_empty(), "embedding needs at least one text");
                 let count = input.texts.len();
                 let raw = self
                     .post(
@@ -160,9 +235,9 @@ impl OllamaProvider {
                         }),
                     )
                     .await?;
-                let result: EmbeddingResult =
-                    serde_json::from_value(raw).context("invalid Ollama embedding result")?;
-                ensure!(
+                let result: EmbeddingResult = serde_json::from_value(raw)
+                    .map_err(|_| invalid("invalid Ollama embedding result"))?;
+                check!(
                     result.embeddings.len() == count,
                     "Ollama returned the wrong number of embeddings"
                 );
@@ -171,14 +246,20 @@ impl OllamaProvider {
                     output: json!({"vectors": result.embeddings}),
                 })
             }
-            other => bail!("Ollama does not support inference task {other:?}"),
+            _ => Err(invalid(
+                "Ollama does not support this task; use chat or embedding",
+            )),
         }
     }
 }
 
 impl InferenceBackend for OllamaProvider {
     fn infer<'a>(&'a self, request: &'a InferenceRequest) -> BoxFuture<'a, InferenceResponse> {
-        Box::pin(self.infer_inner(request))
+        Box::pin(async move {
+            self.infer_inner(request).await.map_err(|error| {
+            if error.downcast_ref::<ProviderFailure>().is_some() { error } else { invalid("Invalid Ollama chat input; check message roles, tool calls, and JSON arguments") }
+        })
+        })
     }
 }
 
@@ -233,7 +314,7 @@ fn ollama_messages(messages: Vec<ChatMessage>) -> Result<Vec<Value>> {
                         call["function"]["arguments"] = serde_json::from_str(encoded)?;
                     }
                     call.as_object_mut()
-                        .context("tool call required")?
+                        .ok_or_else(|| invalid("tool call required"))?
                         .remove("id");
                     call.as_object_mut().unwrap().remove("type");
                 }
