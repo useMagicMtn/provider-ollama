@@ -34,7 +34,7 @@ CI checks out the public MagicMtn repository at `SDK_REVISION` and runs on macOS
 
 ## Inference contract
 
-The executable identifies as `ollama`, advertises `chat` and `embedding`, and serves persistent, newline-delimited JSON RPC on stdin/stdout through the shared provider framework. Keep stdout reserved for protocol responses. Discovery does not contact Ollama. The manifest has no credential or account-setup requirement and declares no provider-distributed model choices or serving lifecycle operations. Users select models already available on their own Ollama instance. Protocol v1 is the current SDK contract for this credential-free adapter; protocol v2 is for providers with explicit broker credentials.
+The executable identifies as `ollama`, advertises `chat` and `embedding`, and serves persistent, newline-delimited JSON RPC on stdin/stdout through the shared provider framework. Keep stdout reserved for protocol responses. Discovery does not contact Ollama. The manifest has no credential or account-setup requirement and declares no provider-distributed model choices or serving lifecycle operations. Users select models already available on their own Ollama instance. Protocol v5 returns structured failures without broker credentials; legacy v1 dispatch retains the original error envelope. Use a host with protocol v5 support for this package.
 
 Chat input contains `messages` and optional `tools`. The SDK normalizes shared chat messages before translation. Outgoing Ollama calls use object-valued tool arguments and native tool names; replies restore shared tool-call IDs and JSON-encoded arguments. Replies must be complete assistant messages. Additional response fields are retained in `usage`. The existing `think` setting is enabled for names beginning with `qwen3:` and disabled otherwise.
 
@@ -79,7 +79,7 @@ cargo test --locked --test sdk_host maintainer_archive_installs_and_dispatches_w
 magic provider install --file dist/ollama-0.1.1-macos-aarch64.tar.gz
 ```
 
-Substitute your generated archive's filename. The script writes `dist/ollama-<version>-<os>-<arch>.tar.gz` containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 1 from `package.metadata.magicmtn` in `Cargo.toml` and the executable's SHA-256 checksum. The archive test installs it into a temporary SDK Registry, verifies discovery, checks inference rejection and persistent dispatch, and shuts the process down. Rust, the SDK checkout, and Python are build requirements; Ollama and its model files remain external runtime requirements.
+Substitute your generated archive's filename. The script writes `dist/ollama-<version>-<os>-<arch>.tar.gz` containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 5 from `package.metadata.magicmtn` in `Cargo.toml` and the executable's SHA-256 checksum. The archive test installs it into a temporary SDK Registry, verifies discovery, checks inference rejection and persistent dispatch, and shuts the process down. Rust, the SDK checkout, and Python are build requirements; Ollama and its model files remain external runtime requirements.
 
 Before publishing, inspect the archive, verify its checksum and discovery response, and run the live inference checks on each platform you distribute. Test installation with the open-source MagicMtn CLI. Never overwrite an existing released version with different binary contents: use a new version and digest, and retain older artifacts for existing session bindings. Include the Apache-2.0 license in distributions.
 

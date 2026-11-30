@@ -21,7 +21,7 @@ Run relevant checks after changes. Tests bind ephemeral loopback ports and use m
 
 ## Change boundaries
 
-- Preserve provider identity `ollama`, protocol version 1, and advertised `chat`/`embedding` capabilities. Stdout belongs to JSON RPC; discovery must work without Ollama running.
+- Preserve provider identity `ollama`, legacy protocol v1 compatibility and credential-free v5 diagnostics, and advertised `chat`/`embedding` capabilities. Stdout belongs to JSON RPC; discovery must work without Ollama running.
 - Preserve the public library API, including `VERSION`, `OllamaProvider::localhost`, `OllamaProvider::new`, and builds without the default `plugin` feature. Public API and trait implementations are not dead code merely because this repository has no callers.
 - Keep shared chat normalization, tool-call IDs, JSON argument translation, tool-result names, usage fields, and complete-assistant-response checks intact.
 - Preserve embedding batching, disabled truncation, and output count validation.
