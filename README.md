@@ -38,7 +38,15 @@ Use the archive filename printed by `package.sh`. Install it on the host that ru
 
 Start Ollama if it is not already running (`ollama serve`), download the models you intend to use with `ollama pull`, and check them with `ollama list`.
 
-Register models in MagicMtn with provider `ollama` and the full Ollama model name, including its tag. Put the tag in the model name rather than the separate model version field. Choose a model with tool-call support for agents that execute tools, and an embedding model for embedding requests.
+MagicMtn discovers installed chat models with tool support through the provider and caches the list. After pulling or removing a model outside MagicMtn, refresh the local catalog:
+
+```sh
+magic --local pi catalog --refresh
+```
+
+SDK hosts use `InferenceBackend::list_models` or the `inference_models_list` operation. Discovery lists installed models and inspects their capabilities without loading them for inference. The catalog uses a conservative context budget capped by each model's native limit.
+
+For explicit model registrations, use provider `ollama` and the full model name, including its tag. Put the tag in the model name rather than the separate model version field. Use an embedding model for embedding requests.
 
 Supported behavior:
 

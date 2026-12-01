@@ -75,7 +75,10 @@ macro_rules! check {
 /// Capabilities of the credential-free local inference adapter.
 /// Discovery declares task support without contacting Ollama or selecting a model.
 pub fn capabilities() -> magicmtn_sdk::plugin::Capabilities {
-    magicmtn_sdk::plugin::Capabilities::inference(vec!["chat".into(), "embedding".into()])
+    let mut capabilities =
+        magicmtn_sdk::plugin::Capabilities::inference(vec!["chat".into(), "embedding".into()]);
+    capabilities.inference_model_discovery = true;
+    capabilities
 }
 
 #[derive(Clone)]
@@ -113,6 +116,7 @@ impl OllamaProvider {
         );
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(300))
             .build()?;
         Ok(Self { client, base_url })
@@ -254,6 +258,92 @@ impl OllamaProvider {
 }
 
 impl InferenceBackend for OllamaProvider {
+    fn list_models(&self) -> BoxFuture<'_, Vec<magicmtn_sdk::plugin::DiscoveredModel>> {
+        Box::pin(async move {
+            use magicmtn_sdk::plugin::{DiscoveredModel, InferenceModel};
+            let mut response = self
+                .client
+                .get(self.base_url.join("api/tags")?)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|_| {
+                    failure(
+                        "connection_failed",
+                        "Could not list local Ollama models",
+                        "Check the local Ollama listener and refresh the model catalog.",
+                        None,
+                    )
+                })?;
+            check!(
+                response.status().is_success(),
+                "invalid Ollama model catalog response"
+            );
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| invalid("invalid Ollama model catalog response"))?
+            {
+                check!(
+                    bytes.len().saturating_add(chunk.len()) <= 1024 * 1024,
+                    "invalid Ollama model catalog size"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("invalid Ollama model catalog response"))?;
+            let entries = value["models"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid Ollama model catalog entries"))?;
+            check!(entries.len() <= 4096, "invalid Ollama model catalog size");
+            let mut models = Vec::new();
+            for entry in entries {
+                let id = entry["name"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid Ollama model identity"))?;
+                if id.ends_with(":cloud") {
+                    continue;
+                }
+                check!(
+                    !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control),
+                    "invalid Ollama model identity"
+                );
+                let details = self.post("api/show", json!({"model":id})).await?;
+                let capabilities = details["capabilities"]
+                    .as_array()
+                    .ok_or_else(|| invalid("invalid Ollama model capabilities"))?;
+                if !capabilities.iter().any(|c| c == "completion")
+                    || !capabilities.iter().any(|c| c == "tools")
+                {
+                    continue;
+                }
+                // A model's native maximum is not the server's configured window.
+                // Keep the selectable budget conservative without loading a model.
+                let native = details["model_info"]
+                    .as_object()
+                    .and_then(|info| {
+                        info.iter()
+                            .find(|(key, _)| key.ends_with(".context_length"))
+                    })
+                    .and_then(|(_, v)| v.as_u64())
+                    .unwrap_or(4096);
+                let context_window = native.min(4096) as u32;
+                check!(context_window > 0, "invalid Ollama model context window");
+                models.push(DiscoveredModel {
+                    model: InferenceModel {
+                        id: id.into(),
+                        name: id.into(),
+                        context_window,
+                        max_tokens: context_window.min(1024),
+                    },
+                    deployment_required: false,
+                });
+            }
+            Ok(models)
+        })
+    }
+
     fn infer<'a>(&'a self, request: &'a InferenceRequest) -> BoxFuture<'a, InferenceResponse> {
         Box::pin(async move {
             self.infer_inner(request).await.map_err(|error| {
@@ -373,6 +463,32 @@ mod tests {
             task: task.into(),
             input,
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_lists_installed_tool_models_without_loading_them() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let app=Router::new().route("/api/tags",get(||async {Json(json!({"models":[{"name":"fixture:tools"},{"name":"fixture:embedding"},{"name":"fixture:cloud"}]}))}))
+            .route("/api/show",post(|Json(body):Json<Value>|async move {
+                let capabilities=if body["model"]=="fixture:tools" {json!(["completion","tools"])} else {json!(["embedding"])};
+                Json(json!({"capabilities":capabilities,"model_info":{"fixture.context_length":8192}}))
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let models = OllamaProvider::new(root)
+            .unwrap()
+            .list_models()
+            .await
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model.id, "fixture:tools");
+        assert!(!models[0].deployment_required);
+        assert!(models[0].model.max_tokens <= models[0].model.context_window);
+        task.abort();
     }
 
     #[test]
