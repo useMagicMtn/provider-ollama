@@ -2,3 +2,5 @@
 .DS_Store
 /.cargo/config.toml
 /dist/
+/coverage-rust.lcov
+*.profraw

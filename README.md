@@ -5,6 +5,13 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/useMagicMtn/provider-ollama" alt="Apache 2.0 license"></a>
+  <a href="https://app.codecov.io/gh/useMagicMtn/provider-ollama"><img src="https://codecov.io/gh/useMagicMtn/provider-ollama/branch/main/graph/badge.svg" alt="Code coverage"></a>
+</p>
+
+<p align="center"><a href="https://magicmtn.ai/registry/ollama">View in the Provider Registry</a> &nbsp;•&nbsp; <a href="CONTRIBUTING.md">Contributing</a></p>
+
 # Ollama provider for MagicMtn
 
 Run chat, tool calls, and text embeddings on your own hardware with MagicMtn and Ollama. This provider translates MagicMtn's shared inference format to Ollama's native API and runs as an independently installed executable.
