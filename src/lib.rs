@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+use magicmtn_sdk::plugin::rpc::MessageLimit;
 use magicmtn_sdk::plugin::{ErrorCode, ProviderDiagnostics, ProviderError, ProviderFailure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -75,7 +76,10 @@ macro_rules! check {
 /// Capabilities of the credential-free local inference adapter.
 /// Discovery declares task support without contacting Ollama or selecting a model.
 pub fn capabilities() -> magicmtn_sdk::plugin::Capabilities {
-    magicmtn_sdk::plugin::Capabilities::inference(vec!["chat".into(), "embedding".into()])
+    let mut capabilities =
+        magicmtn_sdk::plugin::Capabilities::inference(vec!["chat".into(), "embedding".into()]);
+    capabilities.inference_model_discovery = true;
+    capabilities
 }
 
 #[derive(Clone)]
@@ -113,12 +117,15 @@ impl OllamaProvider {
         );
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(300))
             .build()?;
         Ok(Self { client, base_url })
     }
 
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let limit = message_limit()?;
         let url = self.base_url.join(path)?;
         let response = self.client.post(url).json(&body).send().await.map_err(|error| {
             failure(if error.is_timeout() { "request_timeout" } else { "connection_failed" }, "Could not reach local Ollama", "Check the local Ollama listener and model loading state before retrying; request completion may be unknown.", None)
@@ -146,10 +153,7 @@ impl OllamaProvider {
                 Some(status.as_u16()),
             ));
         }
-        response
-            .json()
-            .await
-            .map_err(|_| invalid("invalid Ollama response"))
+        read_response(response, limit).await
     }
 
     async fn infer_inner(&self, request: &InferenceRequest) -> Result<InferenceResponse> {
@@ -192,8 +196,11 @@ impl OllamaProvider {
                     "model": model, "messages": ollama_messages(input.messages)?, "tools": input.tools,
                     "stream": false, "think": model.starts_with("qwen3:")
                 });
+                let details = self.post("api/show", json!({"model":model})).await?;
+                let (context_window, max_tokens) = model_limits(&details)?;
+                body["options"] = json!({"num_ctx":context_window,"num_predict":max_tokens});
                 if request.model.parameters == json!({"temperature": 0}) {
-                    body["options"] = request.model.parameters.clone();
+                    body["options"]["temperature"] = json!(0);
                 }
                 let raw = self.post("api/chat", body).await?;
                 let result: ChatResult = serde_json::from_value(raw)
@@ -253,7 +260,155 @@ impl OllamaProvider {
     }
 }
 
+// Model defaults come from /api/show, not from provider policy. Missing or
+// malformed native metadata must not create an invented token budget.
+fn model_limits(details: &Value) -> Result<(u32, u32)> {
+    let info = details["model_info"]
+        .as_object()
+        .ok_or_else(|| invalid("invalid Ollama model context window"))?;
+    let architecture = info.get("general.architecture").and_then(Value::as_str);
+    let native = if let Some(architecture) = architecture {
+        info.get(&format!("{architecture}.context_length"))
+    } else {
+        let mut lengths = info
+            .iter()
+            .filter(|(key, _)| key.ends_with(".context_length"));
+        let first = lengths.next().map(|(_, value)| value);
+        check!(
+            lengths.next().is_none(),
+            "invalid Ollama model context window"
+        );
+        first
+    }
+    .and_then(Value::as_u64)
+    .and_then(|value| u32::try_from(value).ok())
+    .filter(|value| *value > 0)
+    .ok_or_else(|| invalid("invalid Ollama model context window"))?;
+    let parameters = match details.get("parameters") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(parameters)) => parameters,
+        _ => return Err(invalid("invalid Ollama model parameters")),
+    };
+    let mut context = None;
+    let mut output = None;
+    for line in parameters.lines() {
+        let mut fields = line.split_whitespace();
+        let target = match fields.next() {
+            Some("num_ctx") => &mut context,
+            Some("num_predict") => &mut output,
+            _ => continue,
+        };
+        check!(target.is_none(), "invalid Ollama model parameters");
+        let value = fields
+            .next()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| invalid("invalid Ollama model parameters"))?;
+        check!(fields.next().is_none(), "invalid Ollama model parameters");
+        *target = Some(value);
+    }
+    let context_window = match context {
+        None => native,
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| invalid("invalid Ollama model context window"))?
+            .min(native),
+    };
+    let max_tokens = match output {
+        None | Some(-1) | Some(-2) => context_window,
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| invalid("invalid Ollama model output limit"))?
+            .min(context_window),
+    };
+    Ok((context_window, max_tokens))
+}
+
+fn message_limit() -> Result<MessageLimit> {
+    MessageLimit::from_env().map_err(|_| invalid("invalid Ollama host message budget"))
+}
+
+async fn read_response(mut response: reqwest::Response, limit: MessageLimit) -> Result<Value> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| invalid("invalid Ollama response"))?
+    {
+        check!(
+            bytes.len().saturating_add(chunk.len()) as u64 <= limit.bytes(),
+            "invalid Ollama response: host message budget exceeded"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid("invalid Ollama response"))
+}
+
 impl InferenceBackend for OllamaProvider {
+    fn list_models(&self) -> BoxFuture<'_, Vec<magicmtn_sdk::plugin::DiscoveredModel>> {
+        Box::pin(async move {
+            use magicmtn_sdk::plugin::{DiscoveredModel, InferenceModel};
+            let limit = message_limit()?;
+            let response = self
+                .client
+                .get(self.base_url.join("api/tags")?)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|_| {
+                    failure(
+                        "connection_failed",
+                        "Could not list local Ollama models",
+                        "Check the local Ollama listener and refresh the model catalog.",
+                        None,
+                    )
+                })?;
+            check!(
+                response.status().is_success(),
+                "invalid Ollama model catalog response"
+            );
+            let value = read_response(response, limit).await?;
+            let entries = value["models"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid Ollama model catalog entries"))?;
+            check!(entries.len() <= 4096, "invalid Ollama model catalog size");
+            let mut models = Vec::new();
+            for entry in entries {
+                let id = entry["name"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid Ollama model identity"))?;
+                if id.ends_with(":cloud") {
+                    continue;
+                }
+                check!(
+                    !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control),
+                    "invalid Ollama model identity"
+                );
+                let details = self.post("api/show", json!({"model":id})).await?;
+                let capabilities = details["capabilities"]
+                    .as_array()
+                    .ok_or_else(|| invalid("invalid Ollama model capabilities"))?;
+                if !capabilities.iter().any(|c| c == "completion")
+                    || !capabilities.iter().any(|c| c == "tools")
+                {
+                    continue;
+                }
+                let (context_window, max_tokens) = model_limits(&details)?;
+                models.push(DiscoveredModel {
+                    model: InferenceModel {
+                        id: id.into(),
+                        name: id.into(),
+                        context_window,
+                        max_tokens,
+                    },
+                    deployment_required: false,
+                });
+            }
+            Ok(models)
+        })
+    }
+
     fn infer<'a>(&'a self, request: &'a InferenceRequest) -> BoxFuture<'a, InferenceResponse> {
         Box::pin(async move {
             self.infer_inner(request).await.map_err(|error| {
@@ -373,6 +528,67 @@ mod tests {
             task: task.into(),
             input,
         }
+    }
+
+    fn chat_fixture() -> Router {
+        Router::new().route(
+            "/api/show",
+            post(|| async { Json(json!({"model_info":{"fixture.context_length":8192}})) }),
+        )
+    }
+
+    #[test]
+    fn model_limits_follow_metadata_and_explicit_settings() {
+        for (parameters, expected) in [
+            ("", (131072, 131072)),
+            ("num_ctx 32768\nnum_predict 16384", (32768, 16384)),
+            ("num_ctx 262144\nnum_predict -1", (131072, 131072)),
+            ("num_ctx 8192\nnum_predict -2", (8192, 8192)),
+            ("num_predict 2048", (131072, 2048)),
+        ] {
+            let details = json!({"model_info":{"general.architecture":"fixture","fixture.context_length":131072,"other.context_length":1024},"parameters":parameters});
+            assert_eq!(model_limits(&details).unwrap(), expected);
+        }
+        for details in [
+            json!({}),
+            json!({"model_info":{"fixture.context_length":0}}),
+            json!({"model_info":{"fixture.context_length":4294967296_u64}}),
+            json!({"model_info":{"fixture.context_length":8192,"other.context_length":16384}}),
+            json!({"model_info":{"general.architecture":"missing","fixture.context_length":8192}}),
+            json!({"model_info":{"fixture.context_length":8192},"parameters":"num_ctx 0"}),
+            json!({"model_info":{"fixture.context_length":8192},"parameters":"num_predict 0"}),
+            json!({"model_info":{"fixture.context_length":8192},"parameters":"num_ctx invalid"}),
+            json!({"model_info":{"fixture.context_length":8192},"parameters":"num_ctx 4096\nnum_ctx 8192"}),
+        ] {
+            assert!(model_limits(&details).is_err(), "{details}");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_lists_installed_tool_models_without_loading_them() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let app=Router::new().route("/api/tags",get(||async {Json(json!({"models":[{"name":"fixture:tools"},{"name":"fixture:embedding"},{"name":"fixture:cloud"}]}))}))
+            .route("/api/show",post(|Json(body):Json<Value>|async move {
+                let capabilities=if body["model"]=="fixture:tools" {json!(["completion","tools"])} else {json!(["embedding"])};
+                Json(json!({"capabilities":capabilities,"model_info":{"fixture.context_length":8192}}))
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let models = OllamaProvider::new(root)
+            .unwrap()
+            .list_models()
+            .await
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model.id, "fixture:tools");
+        assert!(!models[0].deployment_required);
+        assert_eq!(models[0].model.context_window, 8192);
+        assert_eq!(models[0].model.max_tokens, 8192);
+        task.abort();
     }
 
     #[test]
@@ -495,7 +711,7 @@ mod tests {
                 Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap(),
             )
             .unwrap();
-            let app = Router::new().fallback(move || async move {
+            let app = chat_fixture().fallback(move || async move {
                 (
                     axum::http::StatusCode::from_u16(status).unwrap(),
                     Json(response),
@@ -522,13 +738,14 @@ mod tests {
 
     #[tokio::test]
     async fn maps_chat_and_embeddings_without_changing_task_shapes() {
-        let app = Router::new()
+        let app = chat_fixture()
             .route(
                 "/api/chat",
                 post(|Json(body): Json<Value>| async move {
                     assert_eq!(body["model"], "chat-model");
                     assert_eq!(body["messages"][0]["content"], "Hello");
                     assert_eq!(body["stream"], false);
+                    assert_eq!(body["options"], json!({"num_ctx":8192,"num_predict":8192}));
                     Json(json!({"model":"chat-model","done":true,
                     "message":{"role":"assistant","content":"Hi"}}))
                 }),
@@ -588,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_tool_ids_and_encoded_arguments_map_back_to_ollama() {
-        let app = Router::new().route("/api/chat", post(|Json(body): Json<Value>| async move {
+        let app = chat_fixture().route("/api/chat", post(|Json(body): Json<Value>| async move {
             let messages = &body["messages"];
             assert!(messages[0].get("tool_calls").is_none());
             assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], json!({"program":"echo","args":["a\\b","雪"]}));
@@ -617,12 +834,15 @@ mod tests {
 
     #[tokio::test]
     async fn maps_tool_call_and_result_message() {
-        let app = Router::new().route(
+        let app = chat_fixture().route(
             "/api/chat",
             post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["messages"][1]["role"], "tool");
                 assert_eq!(body["messages"][1]["tool_name"], "run_command");
-                assert_eq!(body["options"], json!({"temperature": 0}));
+                assert_eq!(
+                    body["options"],
+                    json!({"temperature": 0,"num_ctx":8192,"num_predict":8192})
+                );
                 assert_eq!(body["think"], true);
                 Json(
                     json!({"model":"qwen3:0.6b","done":true,"prompt_eval_count":42,

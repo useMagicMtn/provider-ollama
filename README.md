@@ -45,7 +45,15 @@ Use the archive filename printed by `package.sh`. Install it on the host that ru
 
 Start Ollama if it is not already running (`ollama serve`), download the models you intend to use with `ollama pull`, and check them with `ollama list`.
 
-Register models in MagicMtn with provider `ollama` and the full Ollama model name, including its tag. Put the tag in the model name rather than the separate model version field. Choose a model with tool-call support for agents that execute tools, and an embedding model for embedding requests.
+MagicMtn discovers installed chat models with tool support through the provider and caches the list. After pulling or removing a model outside MagicMtn, refresh the local catalog:
+
+```sh
+magic --local pi catalog --refresh
+```
+
+SDK hosts use `InferenceBackend::list_models` or the `inference_models_list` operation. Discovery lists installed models and inspects their capabilities without loading them for inference. The catalog uses each model's native context limit, reduced by an explicit `num_ctx` setting in the model's parameters. Output budgets use an explicit `num_predict` setting when present, up to the context window; otherwise they use the context window. Missing or invalid context metadata fails discovery instead of inventing a limit.
+
+For explicit model registrations, use provider `ollama` and the full model name, including its tag. Put the tag in the model name rather than the separate model version field. Use an embedding model for embedding requests.
 
 Supported behavior:
 
@@ -62,3 +70,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development, the Rust library API, an
 ## License
 
 [Apache License 2.0](LICENSE).
+
+## Context and message limits
+
+Chat requests inspect the selected model's metadata and explicitly send the same `num_ctx` and `num_predict` values used by discovery. This avoids relying on an Ollama server default that may differ from the advertised window. Discovery never loads a model. Larger windows require more memory when inference runs; set `PARAMETER num_ctx` and, optionally, `PARAMETER num_predict` in an [Ollama Modelfile](https://docs.ollama.com/modelfile) to choose a smaller window or output budget, then refresh the catalog.
+
+Configure serialized message budgets in your MagicMtn server's TOML file:
+
+```toml
+[defaults.transport]
+max_message_bytes = 67_108_864
+
+[provider.ollama.transport]
+max_message_bytes = 134_217_728
+```
+
+This example uses 64 MiB globally and 128 MiB for Ollama. The shared SDK default is 64 MiB when no override is configured. The host passes the resolved budget to the provider for catalog, model-detail, chat, embedding, and RPC responses. Byte budgets and model token limits apply independently.
