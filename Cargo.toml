@@ -12,12 +12,10 @@ include = [
     "src/**",
     "Cargo.toml",
     "Cargo.lock",
-    "SDK_REVISION",
     "tests/**/*.rs",
     "README.md",
     "CONTRIBUTING.md",
     "AGENTS.md",
-    ".cargo/config.toml.example",
     "LICENSE",
     ".github/assets/*.svg",
 ]

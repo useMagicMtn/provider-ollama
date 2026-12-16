@@ -4,7 +4,7 @@
 
 This is the Apache-2.0 Ollama inference provider for open-source, self-hosted MagicMtn. Read [CONTRIBUTING.md](CONTRIBUTING.md) for SDK setup, architecture, protocol details, and release verification. Keep the README focused on installation and use.
 
-Copy `.cargo/config.toml.example` to the ignored `.cargo/config.toml` and adjust the SDK paths if necessary. Keep local paths out of source control. Use the loopback test server for automated checks. Build against the public SDK revision pinned in `SDK_REVISION` and keep the CI checkout aligned with that pin.
+Use the published SDK and provider framework pinned in `Cargo.lock` for local builds and CI. Keep local paths out of source control. Use the loopback test server for automated checks.
 
 ## Commands
 

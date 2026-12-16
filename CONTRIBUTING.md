@@ -4,22 +4,11 @@ Preserve the inference contract for users running MagicMtn and Ollama on their o
 
 ## Development setup
 
-Use a Rust toolchain supporting edition 2024 and the public SDK revision recorded in [SDK_REVISION](SDK_REVISION). Packaging also needs Python 3.11+ for its standard-library `tomllib` module. Tests use a loopback mock HTTP server and require neither Ollama nor downloaded models.
-
-The SDK and provider framework currently come from a sibling `provider-sdk` checkout:
-
-```text
-src/
-  provider-sdk/
-  provider-ollama/
-```
+Use a Rust toolchain supporting edition 2024 and Python 3.11 or later for packaging. Cargo downloads [magicmtn-sdk](https://crates.io/crates/magicmtn-sdk) and [magicmtn-provider-framework](https://crates.io/crates/magicmtn-provider-framework) from crates.io at the versions in `Cargo.lock`. The automated tests use a loopback mock server and run without Ollama or downloaded models.
 
 ```sh
-test -f .cargo/config.toml || cp .cargo/config.toml.example .cargo/config.toml
 cargo build --locked
 ```
-
-Adjust the paths in the ignored `.cargo/config.toml` for your checkout layout. `Cargo.lock` records the current SDK and framework dependency graph, including the shared credential and protocol types. The source patches apply to builds; the packaged executable runs independently of the SDK checkout.
 
 ## Repository layout
 
@@ -27,10 +16,9 @@ Adjust the paths in the ignored `.cargo/config.toml` for your checkout layout. `
 - `src/lib.rs`: `InferenceBackend`, shared capability declaration, Ollama HTTP translation, validation, and mock-server tests.
 - `tests/sdk_host.rs`: persistent RPC discovery, failure handling, and package installation through the current SDK host.
 - `package.sh`: native release build and provider archive generation.
-- `.cargo/config.toml.example`: portable starting point for local SDK paths.
-- `.github/workflows/ci.yml`: formatting, lint, and tests against a separate SDK checkout.
+- `.github/workflows/ci.yml`: formatting, lint, tests, and archive verification.
 
-CI checks out the public Provider SDK repository at `SDK_REVISION` and runs on macOS ARM64 and x86-64/ARM64 Linux. It verifies formatting, lint, both feature configurations, the packaged executable, and installation through the standard SDK host. Local builds need no GitHub credentials.
+CI runs on macOS ARM64 and x86-64/ARM64 Linux. It verifies formatting, lint, both feature configurations, the packaged executable, and installation through the standard SDK host. Local builds need no GitHub credentials.
 
 ## Inference contract
 
@@ -76,12 +64,12 @@ For HTTP or protocol changes, also validate the compiled provider through a self
 Build natively on the operating system and architecture you intend to distribute, using the default Cargo target directory and no cross-compilation target:
 
 ```sh
-./package.sh
+archive=$(./package.sh)
 cargo test --locked --test sdk_host maintainer_archive_installs_and_dispatches_with_current_sdk -- --ignored
-magic provider install --file dist/ollama-0.1.1-macos-aarch64.tar.gz
+magic provider install --file "$archive"
 ```
 
-Substitute your generated archive's filename. The script writes `dist/ollama-<version>-<os>-<arch>.tar.gz` containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 5 from `package.metadata.magicmtn` in `Cargo.toml` and the executable's SHA-256 checksum. The archive test installs it into a temporary SDK Registry, verifies discovery, checks inference rejection and persistent dispatch, and shuts the process down. Rust, the SDK checkout, and Python are build requirements; Ollama and its model files remain external runtime requirements.
+The script writes `dist/ollama-<version>-<os>-<arch>.tar.gz` containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 5 from `package.metadata.magicmtn` in `Cargo.toml` and the executable's SHA-256 checksum. The archive test installs it into a temporary SDK Registry, verifies discovery, checks inference rejection and persistent dispatch, and shuts the process down. The executable requires a running Ollama instance with locally installed models.
 
 Before publishing, inspect the archive, verify its checksum and discovery response, and run the live inference checks on each platform you distribute. Test installation with the open-source MagicMtn CLI. Never overwrite an existing released version with different binary contents: use a new version and digest, and retain older artifacts for existing session bindings. Include the Apache-2.0 license in distributions.
 

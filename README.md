@@ -32,14 +32,7 @@ magic provider install ollama
 magic provider list
 ```
 
-Source builds use the public SDK revision pinned in [SDK_REVISION](SDK_REVISION). To build an archive for your host, follow the [source build setup](CONTRIBUTING.md#development-setup), then package and install it.
-
-```sh
-./package.sh
-magic provider install --file dist/ollama-0.1.1-macos-aarch64.tar.gz
-```
-
-Use the archive filename printed by `package.sh`. Install it on the host that runs the provider. MagicMtn manages the executable after installation. The provider uses the SDK’s credential-free protocol v1 and connects directly to your local Ollama instance.
+The provider connects directly to your local Ollama instance without credentials. For source builds and packaging, see [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
 
 ## Use
 
