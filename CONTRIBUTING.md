@@ -6,11 +6,11 @@ Preserve the inference contract for users running MagicMtn and Ollama on their o
 
 Use a Rust toolchain supporting edition 2024 and the public SDK revision recorded in [SDK_REVISION](SDK_REVISION). Packaging also needs Python 3.11+ for its standard-library `tomllib` module. Tests use a loopback mock HTTP server and require neither Ollama nor downloaded models.
 
-The SDK and provider framework currently come from a sibling MagicMtn source checkout:
+The SDK and provider framework currently come from a sibling `provider-sdk` checkout:
 
 ```text
 src/
-  magicmtn/
+  provider-sdk/
   provider-ollama/
 ```
 
@@ -30,7 +30,7 @@ Adjust the paths in the ignored `.cargo/config.toml` for your checkout layout. `
 - `.cargo/config.toml.example`: portable starting point for local SDK paths.
 - `.github/workflows/ci.yml`: formatting, lint, and tests against a separate SDK checkout.
 
-CI checks out the public MagicMtn repository at `SDK_REVISION` and runs on macOS ARM64 and x86-64/ARM64 Linux. It verifies formatting, lint, both feature configurations, the packaged executable, and installation through the standard SDK host. Local builds need no GitHub credentials.
+CI checks out the public Provider SDK repository at `SDK_REVISION` and runs on macOS ARM64 and x86-64/ARM64 Linux. It verifies formatting, lint, both feature configurations, the packaged executable, and installation through the standard SDK host. Local builds need no GitHub credentials.
 
 ## Inference contract
 
